@@ -14,7 +14,7 @@ compile_error!(
 mod ffi;
 
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
     fs,
     path::{Component, Path, PathBuf},
     ptr,
@@ -50,6 +50,7 @@ struct Core {
     callbacks: Callbacks,
     emulator: Option<Emulator>,
     video: Vec<u16>,
+    pending_save_state: Option<Vec<u8>>,
 }
 
 static CORE: Mutex<Core> = Mutex::new(Core {
@@ -62,6 +63,7 @@ static CORE: Mutex<Core> = Mutex::new(Core {
     },
     emulator: None,
     video: Vec::new(),
+    pending_save_state: None,
 });
 
 fn core() -> MutexGuard<'static, Core> {
@@ -211,6 +213,7 @@ pub extern "C" fn retro_deinit() {
         let mut core = core();
         core.emulator = None;
         core.video.clear();
+        core.pending_save_state = None;
     });
 }
 
@@ -329,6 +332,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
 
         let mut core = core();
         core.video.clear();
+        core.pending_save_state = None;
         core.emulator = Some(emulator);
         let environment = core.callbacks.environment;
         if let Some(emulator) = core.emulator.as_mut() {
@@ -353,6 +357,7 @@ pub extern "C" fn retro_unload_game() {
         let mut core = core();
         core.emulator = None;
         core.video.clear();
+        core.pending_save_state = None;
     });
 }
 
@@ -370,6 +375,7 @@ pub extern "C" fn retro_run() {
         if core.emulator.is_none() {
             return;
         }
+        core.pending_save_state = None;
         let environment = core.callbacks.environment;
         if core_options_updated(environment)
             && let Some(emulator) = core.emulator.as_mut()
@@ -415,7 +421,9 @@ pub extern "C" fn retro_run() {
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_reset() {
     guard((), || {
-        if let Some(emulator) = core().emulator.as_mut() {
+        let mut core = core();
+        core.pending_save_state = None;
+        if let Some(emulator) = core.emulator.as_mut() {
             emulator.reset();
         }
     });
@@ -424,10 +432,26 @@ pub extern "C" fn retro_reset() {
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_serialize_size() -> usize {
     guard(0, || {
-        if core().emulator.is_some() {
-            SERIALIZED_STATE_CAPACITY
-        } else {
-            0
+        let mut core = core();
+        let Some(emulator) = core.emulator.as_ref() else {
+            core.pending_save_state = None;
+            return 0;
+        };
+        match emulator.save_state() {
+            Ok(state) => {
+                let total = SAVE_STATE_HEADER_LEN.saturating_add(state.len());
+                if total > SERIALIZED_STATE_CAPACITY {
+                    core.pending_save_state = None;
+                    return 0;
+                }
+                core.pending_save_state = Some(state);
+                total
+            }
+            Err(error) => {
+                log::error!("failed to size state: {error}");
+                core.pending_save_state = None;
+                0
+            }
         }
     })
 }
@@ -456,27 +480,35 @@ fn read_save_state_payload(data: &[u8]) -> Option<&[u8]> {
 /// `data` must point to at least `size` writable bytes.
 pub unsafe extern "C" fn retro_serialize(data: *mut c_void, size: usize) -> bool {
     guard(false, || {
-        if data.is_null() || size < SERIALIZED_STATE_CAPACITY {
+        if data.is_null() || size < SAVE_STATE_HEADER_LEN {
             return false;
         }
-        let core = core();
-        let Some(emulator) = core.emulator.as_ref() else {
-            return false;
-        };
-        let state = match emulator.save_state() {
-            Ok(state) => state,
-            Err(error) => {
-                log::error!("failed to serialize state: {error}");
-                return false;
+        let mut core = core();
+        let state = match core.pending_save_state.take() {
+            Some(cached) => cached,
+            None => {
+                let Some(emulator) = core.emulator.as_ref() else {
+                    return false;
+                };
+                match emulator.save_state() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        log::error!("failed to serialize state: {error}");
+                        return false;
+                    }
+                }
             }
         };
         if state.len() > size - SAVE_STATE_HEADER_LEN {
             return false;
         }
         let output = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), size) };
-        output.fill(0);
         write_save_state_header(output);
-        output[SAVE_STATE_HEADER_LEN..SAVE_STATE_HEADER_LEN + state.len()].copy_from_slice(&state);
+        let written = SAVE_STATE_HEADER_LEN + state.len();
+        output[SAVE_STATE_HEADER_LEN..written].copy_from_slice(&state);
+        if written < size {
+            output[written..].fill(0);
+        }
         true
     })
 }
@@ -495,6 +527,7 @@ pub unsafe extern "C" fn retro_unserialize(data: *const c_void, size: usize) -> 
             return false;
         };
         let mut core = core();
+        core.pending_save_state = None;
         let Some(emulator) = core.emulator.as_mut() else {
             return false;
         };
@@ -692,14 +725,16 @@ fn register_input_descriptors(environment: EnvironmentCallback) {
         descriptor(JOYPAD_DOWN, c"Down"),
         descriptor(JOYPAD_LEFT, c"Left"),
         descriptor(JOYPAD_RIGHT, c"Right"),
-        descriptor(JOYPAD_A, c"B"),
-        descriptor(JOYPAD_B, c"N"),
-        descriptor(JOYPAD_X, c"M"),
-        descriptor(JOYPAD_Y, c"G"),
-        descriptor(JOYPAD_SELECT, c"H"),
-        descriptor(JOYPAD_START, c"J"),
+        descriptor(JOYPAD_A, c"Enter"),
+        descriptor(JOYPAD_B, c"Escape"),
+        descriptor(JOYPAD_X, c"Space"),
+        descriptor(JOYPAD_Y, c"Y"),
+        descriptor(JOYPAD_SELECT, c"F1"),
+        descriptor(JOYPAD_START, c"Help"),
         descriptor(JOYPAD_L, c"Page Up"),
         descriptor(JOYPAD_R, c"Page Down"),
+        descriptor(JOYPAD_L2, c"F2"),
+        descriptor(JOYPAD_R2, c"F3"),
         InputDescriptor {
             port: 0,
             device: DEVICE_POINTER,
@@ -742,14 +777,16 @@ fn read_joypad(callback: InputStateCallback) -> Vec<u8> {
         (JOYPAD_DOWN, 21),
         (JOYPAD_RIGHT, 22),
         (JOYPAD_LEFT, 23),
-        (JOYPAD_A, b'b'),
-        (JOYPAD_B, b'n'),
-        (JOYPAD_X, b'm'),
-        (JOYPAD_Y, b'g'),
-        (JOYPAD_SELECT, b'h'),
-        (JOYPAD_START, b'j'),
+        (JOYPAD_A, 13),
+        (JOYPAD_B, 27),
+        (JOYPAD_X, b' '),
+        (JOYPAD_Y, b'y'),
+        (JOYPAD_SELECT, 28),
+        (JOYPAD_START, 25),
         (JOYPAD_L, 19),
         (JOYPAD_R, 14),
+        (JOYPAD_L2, 29),
+        (JOYPAD_R2, 30),
     ];
     mappings
         .into_iter()
@@ -894,11 +931,36 @@ fn import_companion_files(
             })
         })
         .unwrap_or(parent);
-    // EmulatorJS unpacks a flat ZIP archive into the wasm filesystem root,
-    // which also holds its own virtual directories (/dev, /proc, /usr). Only
-    // import the files sitting directly in the root in that case.
-    let recurse = !(cfg!(target_os = "emscripten") && root == Path::new("/"));
-    import_directory(root, root, program_path, files, recurse)
+    // EmulatorJS mounts a flat ROM and external game files directly under the
+    // wasm filesystem root (`/`), which also holds virtual system directories
+    // (`/dev`, `/proc`, `/usr`, `/home`, ...). Skip those system directories so
+    // companion resource trees such as `/LavaData` and `/GVMdata` are imported.
+    let skip_system_dirs = cfg!(target_os = "emscripten") && root == Path::new("/");
+    import_directory(root, root, program_path, files, skip_system_dirs)
+}
+
+fn is_emscripten_system_dir(name: &OsStr) -> bool {
+    matches!(
+        name.to_str().map(str::to_ascii_lowercase).as_deref(),
+        Some(
+            "bin"
+                | "data"
+                | "dev"
+                | "etc"
+                | "home"
+                | "lib"
+                | "proc"
+                | "saves"
+                | "sbin"
+                | "shader"
+                | "states"
+                | "sys"
+                | "system"
+                | "tmp"
+                | "usr"
+                | "var"
+        )
+    )
 }
 
 fn import_packaged_resources(program_path: &Path, emulator: &mut Emulator) {
@@ -932,16 +994,17 @@ fn import_directory(
     directory: &Path,
     program_path: &Path,
     files: &mut lavaxemu_core::VirtualFileSystem,
-    recurse: bool,
+    skip_system_dirs: bool,
 ) -> std::io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            if recurse {
-                import_directory(root, &path, program_path, files, recurse)?;
+            if skip_system_dirs && directory == root && is_emscripten_system_dir(&entry.file_name()) {
+                continue;
             }
+            import_directory(root, &path, program_path, files, false)?;
         } else if file_type.is_file() && path != program_path {
             let relative = path
                 .strip_prefix(root)
@@ -959,6 +1022,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     static VIDEO_WIDTH: AtomicU32 = AtomicU32::new(0);
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     unsafe extern "C" fn environment(command: u32, data: *mut c_void) -> bool {
         // Answer the theme variable so the load path exercises the option
@@ -985,6 +1049,7 @@ mod tests {
 
     #[test]
     fn loads_runs_and_serializes_content() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut image = [0_u8; 17];
         image[..4].copy_from_slice(b"LAV\x12");
         image[9] = 10;
@@ -1230,5 +1295,76 @@ mod tests {
             DisplayTheme::Classic
         );
         assert_eq!(read_theme_option(None), DisplayTheme::Classic);
+    }
+
+    #[test]
+    fn maps_retropad_to_standard_confirm_cancel_and_directions_one_to_one() {
+        unsafe extern "C" fn all_joypad(_port: u32, device: u32, _index: u32, id: u32) -> i16 {
+            i16::from(device == DEVICE_JOYPAD && id <= JOYPAD_R2)
+        }
+        let keys = read_joypad(Some(all_joypad));
+        assert_eq!(keys.len(), 14);
+        assert!(keys.contains(&13), "JOYPAD_A must send Enter (13)");
+        assert!(keys.contains(&27), "JOYPAD_B must send Escape (27)");
+        assert!(keys.contains(&20) && keys.contains(&21) && keys.contains(&22) && keys.contains(&23));
+        let unique: std::collections::BTreeSet<u8> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), keys.len(), "each RetroPad button must map to a distinct guest key");
+
+        unsafe extern "C" fn only_a(_port: u32, device: u32, _index: u32, id: u32) -> i16 {
+            i16::from(device == DEVICE_JOYPAD && id == JOYPAD_A)
+        }
+        unsafe extern "C" fn only_b(_port: u32, device: u32, _index: u32, id: u32) -> i16 {
+            i16::from(device == DEVICE_JOYPAD && id == JOYPAD_B)
+        }
+        assert_eq!(read_joypad(Some(only_a)), vec![13]);
+        assert_eq!(read_joypad(Some(only_b)), vec![27]);
+    }
+
+    #[test]
+    fn emscripten_root_import_recurses_companion_dirs_and_skips_system_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("game.lav");
+        fs::write(&program, b"LAV\x12").unwrap();
+        fs::write(root.path().join("BM_Stage.txt"), b"stage1").unwrap();
+        fs::create_dir_all(root.path().join("LavaData")).unwrap();
+        fs::write(root.path().join("LavaData/game.dat"), b"payload").unwrap();
+        fs::create_dir_all(root.path().join("GVMdata")).unwrap();
+        fs::write(root.path().join("GVMdata/tank.dat"), b"tank").unwrap();
+        for sys in ["dev", "proc", "usr", "system", "saves", "states", "tmp"] {
+            let dir = root.path().join(sys);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ignored.bin"), b"sys").unwrap();
+        }
+        let mut vfs = lavaxemu_core::VirtualFileSystem::default();
+        import_directory(root.path(), root.path(), &program, &mut vfs, true).unwrap();
+        assert_eq!(vfs.file("/BM_Stage.txt"), Some(&b"stage1"[..]));
+        assert_eq!(vfs.file("/LavaData/game.dat"), Some(&b"payload"[..]));
+        assert_eq!(vfs.file("/GVMdata/tank.dat"), Some(&b"tank"[..]));
+        assert_eq!(vfs.file("/dev/ignored.bin"), None);
+        assert_eq!(vfs.file("/system/ignored.bin"), None);
+        assert_eq!(vfs.file("/saves/ignored.bin"), None);
+    }
+
+    #[test]
+    fn compact_save_state_size_avoids_64mib_padding() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut image = [0_u8; 17];
+        image[..4].copy_from_slice(b"LAV\x12");
+        image[9] = 10;
+        image[10] = 5;
+        image[16] = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compact.lav");
+        fs::write(&path, image).unwrap();
+        let c_path = CString::new(path.to_str().unwrap()).unwrap();
+        let info = GameInfo { path: c_path.as_ptr(), data: ptr::null(), size: 0, meta: ptr::null() };
+        retro_set_environment(Some(environment));
+        assert!(unsafe { retro_load_game(&info) });
+        let size = retro_serialize_size();
+        assert!(size > SAVE_STATE_HEADER_LEN && size < 24 * 1024 * 1024, "unexpected state size: {size}");
+        let mut buf = vec![0_u8; size];
+        assert!(unsafe { retro_serialize(buf.as_mut_ptr().cast(), buf.len()) });
+        assert!(unsafe { retro_unserialize(buf.as_ptr().cast(), buf.len()) });
+        retro_unload_game();
     }
 }

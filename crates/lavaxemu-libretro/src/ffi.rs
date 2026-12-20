@@ -38,6 +38,8 @@ pub const JOYPAD_A: u32 = 8;
 pub const JOYPAD_X: u32 = 9;
 pub const JOYPAD_L: u32 = 10;
 pub const JOYPAD_R: u32 = 11;
+pub const JOYPAD_L2: u32 = 12;
+pub const JOYPAD_R2: u32 = 13;
 
 pub const POINTER_X: u32 = 0;
 pub const POINTER_Y: u32 = 1;
