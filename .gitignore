@@ -1,6 +1,5 @@
 /target/
 /tmp/
-/AGENTS.md
 .claude/
 *.dll
 *.so
@@ -10,3 +9,5 @@
 *.state
 out/
 site/data/
+
+/.retrom-work/
