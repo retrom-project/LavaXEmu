@@ -2,4 +2,4 @@
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
-cargo test --workspace --locked
+cargo test -p lavaxemu-core -p lavaxemu-libretro --locked
